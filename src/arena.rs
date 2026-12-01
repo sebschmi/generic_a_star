@@ -122,6 +122,22 @@ impl ArenaFullError {
     }
 }
 
+/// Panics because a node index is not below the slot count of the arena.
+///
+/// The panics of the slot lookups are not inlined, so they do not bloat the inlined lookups.
+#[cold]
+#[inline(never)]
+fn index_out_of_bounds(index: usize, slot_count: usize) -> ! {
+    panic!("node index {index} is out of bounds (the arena has {slot_count} slots)")
+}
+
+/// Panics because the node at the given index was removed or taken.
+#[cold]
+#[inline(never)]
+fn removed_node(index: usize) -> ! {
+    panic!("node {index} was removed from the arena")
+}
+
 /// The base-2 logarithm of the number of slots of a chunk.
 const CHUNK_SIZE_LOG2: u32 = 16;
 pub(crate) const CHUNK_SIZE: usize = 1 << CHUNK_SIZE_LOG2;
@@ -221,30 +237,48 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
     /// The slot is accessed by pointer arithmetic, without creating a reference to its whole chunk,
     /// so this does not conflict with a pointer to another slot that is held by the search
     /// (see [`Self::get_ptr`]).
+    ///
+    /// **Panics** if the index is not below the slot count.
     #[inline]
     fn slot(&self, index: NodeIndex<I>) -> &Option<Node> {
-        debug_assert!(index.as_usize() < self.slot_count);
-        let (chunk, offset) = Self::locate(index.as_usize());
-        let chunk = &self.chunks[chunk];
-        assert!(offset < chunk.len());
-        // SAFETY: `offset` is below the length of the chunk, so the pointer is in bounds of its buffer and points to an
-        // initialised slot. The returned reference borrows `self`, so the slot cannot be changed while it lives.
-        unsafe { &*chunk.as_ptr().add(offset) }
+        let index = index.as_usize();
+        // A single check, instead of bounds checks for the chunk and for the offset.
+        if index >= self.slot_count {
+            index_out_of_bounds(index, self.slot_count);
+        }
+        let (chunk, offset) = Self::locate(index);
+        // SAFETY: `index < slot_count`, so by the invariant of `chunks`, `chunk` is below the number of chunks and
+        // `offset` is below the length of that chunk. So the pointer is in bounds of the chunk's buffer and points to
+        // an initialised slot. The returned reference borrows `self`, so the slot cannot be changed while it lives.
+        unsafe {
+            let chunk = self.chunks.get_unchecked(chunk);
+            debug_assert!(offset < chunk.len());
+            &*chunk.as_ptr().add(offset)
+        }
     }
 
     /// Returns the slot with the given index mutably.
     ///
     /// Like [`Self::slot`], this does not create a reference to the other slots of the chunk.
+    ///
+    /// **Panics** if the index is not below the slot count.
     #[inline]
     fn slot_mut(&mut self, index: NodeIndex<I>) -> &mut Option<Node> {
-        debug_assert!(index.as_usize() < self.slot_count);
-        let (chunk, offset) = Self::locate(index.as_usize());
-        let chunk = &mut self.chunks[chunk];
-        assert!(offset < chunk.len());
-        // SAFETY: `offset` is below the length of the chunk, so the pointer is in bounds of its buffer and points to an
-        // initialised slot. The returned reference mutably borrows `self`, so no other reference to the slot can be
-        // created through the arena while it lives.
-        unsafe { &mut *chunk.as_mut_ptr().add(offset) }
+        let index = index.as_usize();
+        // A single check, instead of bounds checks for the chunk and for the offset.
+        if index >= self.slot_count {
+            index_out_of_bounds(index, self.slot_count);
+        }
+        let (chunk, offset) = Self::locate(index);
+        // SAFETY: `index < slot_count`, so by the invariant of `chunks`, `chunk` is below the number of chunks and
+        // `offset` is below the length of that chunk. So the pointer is in bounds of the chunk's buffer and points to
+        // an initialised slot. The returned reference mutably borrows `self`, so no other reference to the slot can
+        // be created through the arena while it lives.
+        unsafe {
+            let chunk = self.chunks.get_unchecked_mut(chunk);
+            debug_assert!(offset < chunk.len());
+            &mut *chunk.as_mut_ptr().add(offset)
+        }
     }
 
     /// Returns the node at the given index.
@@ -254,7 +288,7 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
     pub fn get(&self, index: NodeIndex<I>) -> &Node {
         self.slot(index)
             .as_ref()
-            .unwrap_or_else(|| panic!("node {index} was removed from the arena"))
+            .unwrap_or_else(|| removed_node(index.as_usize()))
     }
 
     /// Returns the node at the given index mutably.
@@ -264,7 +298,7 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
     pub fn get_mut(&mut self, index: NodeIndex<I>) -> &mut Node {
         self.slot_mut(index)
             .as_mut()
-            .unwrap_or_else(|| panic!("node {index} was removed from the arena"))
+            .unwrap_or_else(|| removed_node(index.as_usize()))
     }
 
     /// Returns a pointer to the node at the given index, which is not bound to a borrow of the arena.
@@ -287,7 +321,7 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
     pub fn take(&mut self, index: NodeIndex<I>) -> Node {
         self.slot_mut(index)
             .take()
-            .unwrap_or_else(|| panic!("node {index} was removed from the arena"))
+            .unwrap_or_else(|| removed_node(index.as_usize()))
     }
 
     /// Puts a node into a slot emptied by [`Self::take`].
@@ -446,8 +480,20 @@ mod tests {
         assert_eq!(arena.insert(1), Ok(NodeIndex(0)));
     }
 
+    /// An index that is not below the slot count panics instead of reading out of bounds,
+    /// also if its chunk still exists after a reset.
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "node index 3 is out of bounds (the arena has 1 slots)")]
+    fn get_out_of_bounds() {
+        let mut arena = NodeArena::<_>::new();
+        let indices: Vec<_> = (0..5).map(|i| arena.insert(i).unwrap()).collect();
+        arena.reset();
+        arena.insert(0).unwrap();
+        let _ = arena[indices[3]];
+    }
+
+    #[test]
+    #[should_panic(expected = "node 0 was removed from the arena")]
     fn get_removed() {
         let mut arena = NodeArena::<_>::new();
         let index = arena.insert(1).unwrap();

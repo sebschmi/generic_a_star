@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 use crate::{
     AStar, AStarContext, AStarError, AStarIdentifier, AStarNode, AStarResult, AStarState,
-    arena::{ArenaFullError, ArenaIndex},
+    arena::{ArenaFullError, ArenaIndex, CHUNK_SIZE},
     closed_lists::{AStarClosedList, HashClosedList},
     cost::{AStarCost, U64Cost},
     open_lists::{AStarOpenList, linear_heap::LinearHeap},
@@ -232,6 +232,9 @@ fn closed_successors_are_not_pushed() {
     }
 }
 
+/// The number of random cases of the model-based tests (fewer under Miri, which is slow).
+const CASE_COUNT: usize = if cfg!(miri) { 20 } else { 2000 };
+
 /// A small deterministic pseudo random number generator (xorshift64*).
 struct Random(u64);
 
@@ -334,7 +337,7 @@ fn check_search<
 #[test]
 fn random_graphs_find_shortest_paths() {
     let mut random = Random(0x1234_5678_9abc_def1);
-    for case in 0..2000 {
+    for case in 0..CASE_COUNT {
         let node_count = 1 + random.below(12) as usize;
         let edges = random_graph(&mut random, node_count);
         let target = random.below(node_count as u64) as usize;
@@ -418,7 +421,7 @@ fn random_graphs_find_shortest_paths() {
 #[test]
 fn resumed_search_closes_all_nodes_within_cost_limit() {
     let mut random = Random(0x0fed_cba9_8765_4321);
-    for case in 0..2000 {
+    for case in 0..CASE_COUNT {
         let node_count = 1 + random.below(12) as usize;
         let edges = random_graph(&mut random, node_count);
         let target = random.below(node_count as u64) as usize;
@@ -466,6 +469,7 @@ fn resumed_search_closes_all_nodes_within_cost_limit() {
 /// A search that needs more nodes at the same time than its index type allows fails with an error
 /// instead of panicking, and the same search with a larger index type succeeds.
 #[test]
+#[cfg_attr(miri, ignore = "inserts 65535 nodes, too slow for Miri")]
 fn full_arena_is_an_error() {
     // The root has more successors than an arena with u16 indices can hold, and the target is behind the last one.
     let successor_count = <u16 as ArenaIndex>::CAPACITY + 10;
@@ -524,5 +528,93 @@ fn full_arena_is_an_error() {
                 })
             );
         }
+    }
+}
+
+/// Wraps [`Context`] and checks that the expanded node does not change while its successors are inserted.
+struct UnchangedNodeContext(Context);
+
+impl Reset for UnchangedNodeContext {
+    fn reset(&mut self) {}
+}
+
+impl AStarContext for UnchangedNodeContext {
+    type Node = Node;
+
+    fn create_root(&self) -> Self::Node {
+        self.0.create_root()
+    }
+
+    fn generate_successors(&mut self, node: &Self::Node, output: &mut impl Extend<Self::Node>) {
+        let expected = node.clone();
+        // The successors are generated lazily, so `node` is also read between insertions.
+        self.0.generate_successors(node, output);
+        assert_eq!(node, &expected);
+    }
+
+    fn is_target(&self, node: &Self::Node) -> bool {
+        self.0.is_target(node)
+    }
+
+    fn cost_limit(&self) -> Option<U64Cost> {
+        self.0.cost_limit()
+    }
+
+    fn memory_limit(&self) -> Option<usize> {
+        self.0.memory_limit()
+    }
+
+    fn is_label_setting(&self) -> bool {
+        self.0.is_label_setting()
+    }
+}
+
+/// The expanded node stays in the arena while its successors are inserted.
+/// Here, the successors of one node first reuse free slots, and then fill new slots across a chunk boundary.
+#[test]
+fn successors_reuse_slots_and_cross_chunks_during_expansion() {
+    // Node 0 is the root.
+    // Nodes `1..=free` reach the nodes `free + 1..=2 * free` with cost 2, but the root also reaches them directly
+    // with cost 5. These worse copies are popped after the better ones are closed, and their slots are freed.
+    // Then node `big` (cost 6) is expanded, and it has more successors than a chunk has slots.
+    let free = 100;
+    let big = 2 * free + 1;
+    let successor_count = CHUNK_SIZE + 100;
+    let mut edges = Vec::new();
+    for i in 1..=free {
+        edges.push((0, i, 1));
+        edges.push((0, free + i, 5));
+        edges.push((i, free + i, 1));
+    }
+    edges.push((0, big, 6));
+    edges.extend((1..=successor_count).map(|i| (big, big + i, 1)));
+    let target = big + successor_count;
+    // Root, its successors, the better copies, `big` and its successors.
+    let inserted_count = 1 + 3 * free + 1 + successor_count;
+
+    for label_setting in [true, false] {
+        let mut a_star = AStar::<_>::new(UnchangedNodeContext(Context {
+            label_setting,
+            ..Context::new(edges.clone(), target)
+        }));
+        a_star.initialise();
+        assert_eq!(
+            a_star.search(),
+            Ok(AStarResult::FoundTarget {
+                identifier: target,
+                cost: 7u64.into(),
+            }),
+            "label_setting: {label_setting}"
+        );
+        assert_eq!(a_star.performance_counters().suboptimal_opened_nodes, free);
+        // The first successors of `big` reused the slots of the worse copies.
+        let (slot_count, chunk_count) = a_star.nodes.slot_and_chunk_count();
+        assert_eq!(slot_count, inserted_count - free);
+        assert!(chunk_count >= 2);
+        assert_eq!(
+            a_star.nodes.len(),
+            AStarClosedList::<Node, u32>::len(&a_star.closed_list) + a_star.open_list.len()
+        );
+        assert_eq!(a_star.reconstruct_path().len(), 2);
     }
 }

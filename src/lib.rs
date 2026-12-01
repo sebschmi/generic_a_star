@@ -491,14 +491,29 @@ impl<
                     return Ok(AStarResult::NoTarget);
                 }
             };
-            // The node is moved out of the arena while it is processed, and its slot is either filled again
-            // (if the node is closed) or released.
-            let node = self.nodes.take(node_index);
+            // The node stays in its slot while it is expanded, and is afterwards either inserted into the closed list
+            // or removed from the arena.
+            // It is accessed by pointer instead of being moved out of the arena and back, because copying large nodes
+            // twice per expansion is expensive, and a reference that borrows `self.nodes` would not allow inserting
+            // the successors.
+            let node_ptr = self.nodes.get_ptr(node_index);
+            // SAFETY: `node` is used only until the node is inserted into the closed list or removed from the arena,
+            // and each of these calls is the end of this loop iteration (it is followed only by updating counters,
+            // assertions that do not use `node`, and `break`, `continue`, `return` or the end of the loop body).
+            // Until then, the pointer stays valid and no mutable reference to the node exists (see `NodeArena::get_ptr`):
+            // - The node is in neither the open nor the closed list, so its slot is not in the free list,
+            //   and inserting successors only fills free slots or new slots.
+            //   New slots are pushed into chunks that have their full capacity, so no chunk is reallocated or moved.
+            // - The open list, `AStarClosedList::can_skip_node` and `AStarClosedList::get` only get a shared reference
+            //   to the arena. The closed list gets a mutable one only in `AStarClosedList::insert`, which is after
+            //   the last use of `node`. The context has no access to the arena.
+            // - The arena cannot be reset or dropped, since `self` is mutably borrowed by this method.
+            let node: &Context::Node = unsafe { node_ptr.as_ref() };
 
             // Check cost limit.
             // Nodes are ordered by cost plus lower bound.
             if node.cost() + node.a_star_lower_bound() > cost_limit {
-                self.nodes.release(node_index);
+                self.nodes.remove(node_index);
                 self.state = AStarState::Terminated {
                     result: AStarResult::ExceededCostLimit { cost_limit },
                 };
@@ -507,26 +522,23 @@ impl<
 
             // Check memory limit.
             if self.closed_list.len() + self.open_list.len() > node_count_limit {
-                self.nodes.release(node_index);
+                let max_cost = node.cost();
+                self.nodes.remove(node_index);
                 self.state = AStarState::Terminated {
-                    result: AStarResult::ExceededMemoryLimit {
-                        max_cost: node.cost(),
-                    },
+                    result: AStarResult::ExceededMemoryLimit { max_cost },
                 };
-                return Ok(AStarResult::ExceededMemoryLimit {
-                    max_cost: node.cost(),
-                });
+                return Ok(AStarResult::ExceededMemoryLimit { max_cost });
             }
 
             // If label-correcting, abort when the first node more expensive than the cheapest target is visited.
             if node.cost() + node.a_star_lower_bound() > target_cost {
                 debug_assert!(!self.context.is_label_setting());
-                self.nodes.release(node_index);
+                self.nodes.remove(node_index);
                 break;
             }
 
             last_node = Some(node.identifier().clone());
-            let is_target = is_target(&self.context, &node);
+            let is_target = is_target(&self.context, node);
             if DEBUG_ASTAR && is_target {
                 trace!("Node {node} is target");
             }
@@ -539,7 +551,7 @@ impl<
 
             if self
                 .closed_list
-                .can_skip_node(&node, &self.nodes, self.context.is_label_setting())
+                .can_skip_node(node, &self.nodes, self.context.is_label_setting())
             {
                 //println!("Skipping node {node}.");
                 self.performance_counters.suboptimal_opened_nodes += 1;
@@ -569,7 +581,6 @@ impl<
                         if DEBUG_ASTAR {
                             trace!("Context is label setting, so we return the first target found");
                         }
-                        self.nodes.put_back(node_index, node);
                         let had_previous_visit =
                             self.closed_list.insert(node_index, &mut self.nodes);
                         self.performance_counters.closed_nodes += 1;
@@ -603,7 +614,7 @@ impl<
                             trace!("Context is label setting, so we return the first target found");
                         }
                         self.performance_counters.closed_nodes += 1;
-                        self.nodes.release(node_index);
+                        self.nodes.remove(node_index);
                         break;
                     }
                 }
@@ -611,7 +622,7 @@ impl<
                 if DEBUG_ASTAR {
                     trace!("Skipping node {node}");
                 }
-                self.nodes.release(node_index);
+                self.nodes.remove(node_index);
                 continue;
             }
 
@@ -626,14 +637,14 @@ impl<
                 skipped: 0,
                 arena_full: None,
             };
-            self.context.generate_successors(&node, &mut successors);
+            self.context.generate_successors(node, &mut successors);
             applied_cost_limit = applied_cost_limit || successors.applied_cost_limit;
             // Skipped successors count as opened and suboptimal, like they did when they were skipped after popping them.
             self.performance_counters.opened_nodes += successors.pushed + successors.skipped;
             self.performance_counters.suboptimal_opened_nodes += successors.skipped;
 
             if let Some(error) = successors.arena_full {
-                self.nodes.release(node_index);
+                self.nodes.remove(node_index);
                 let error = AStarError::from(error);
                 self.state = AStarState::Failed {
                     error: error.clone(),
@@ -658,7 +669,6 @@ impl<
                     if DEBUG_ASTAR {
                         trace!("Context is label setting, so we return the first target found");
                     }
-                    self.nodes.put_back(node_index, node);
                     let had_previous_visit = self.closed_list.insert(node_index, &mut self.nodes);
                     self.performance_counters.closed_nodes += 1;
                     debug_assert!(!had_previous_visit || !self.context.is_label_setting());
@@ -666,7 +676,6 @@ impl<
                 }
             }
 
-            self.nodes.put_back(node_index, node);
             let had_previous_visit = self.closed_list.insert(node_index, &mut self.nodes);
             self.performance_counters.closed_nodes += 1;
             debug_assert!(

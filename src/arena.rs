@@ -10,6 +10,7 @@
 use std::{
     fmt::{Debug, Display},
     hash::Hash,
+    ptr::NonNull,
 };
 
 use crate::reset::Reset;
@@ -123,13 +124,13 @@ impl ArenaFullError {
 
 /// The base-2 logarithm of the number of slots of a chunk.
 const CHUNK_SIZE_LOG2: u32 = 16;
-const CHUNK_SIZE: usize = 1 << CHUNK_SIZE_LOG2;
+pub(crate) const CHUNK_SIZE: usize = 1 << CHUNK_SIZE_LOG2;
 
 /// Stores the nodes of an A* search.
 ///
 /// Nodes are stored in chunks of `2^16` slots, so growing a large arena never copies all nodes or needs twice the memory.
-/// The first chunk grows like a [`Vec`] until it is full, so small searches allocate little.
-/// The other chunks are allocated with their full capacity, but the operating system only maps the pages that are used.
+/// Each chunk is allocated with its full capacity, but the operating system only maps the pages that are used.
+/// Chunks are never reallocated, so a node does not move while it is in the arena.
 /// Slots of removed nodes are reused by later insertions.
 ///
 /// [`Reset::reset`] removes all nodes, but keeps the chunks for reuse.
@@ -137,7 +138,11 @@ const CHUNK_SIZE: usize = 1 << CHUNK_SIZE_LOG2;
 /// The arena holds at most [`I::CAPACITY`](ArenaIndex::CAPACITY) nodes at the same time.
 /// Inserting more returns an [`ArenaFullError`].
 pub struct NodeArena<Node, I: ArenaIndex = u32> {
-    /// Each chunk holds up to [`CHUNK_SIZE`] slots, and only the last chunk is not full.
+    /// Each chunk has a capacity of exactly [`CHUNK_SIZE`] slots and is never reallocated.
+    ///
+    /// Invariant: slot `i` is at `chunks[i / CHUNK_SIZE][i % CHUNK_SIZE]`, and every slot below `slot_count`
+    /// is initialised (as `Some` or `None`), i.e. it is below the length of its chunk.
+    /// Chunks after the one that contains slot `slot_count - 1` are empty (they are kept for reuse after a reset).
     chunks: Vec<Vec<Option<Node>>>,
     /// The number of slots in use or free, i.e. the index of the next new slot.
     slot_count: usize,
@@ -165,6 +170,12 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
         self.len() == 0
     }
 
+    /// Returns the number of slots in use or free, and the number of chunks.
+    #[cfg(test)]
+    pub(crate) fn slot_and_chunk_count(&self) -> (usize, usize) {
+        (self.slot_count, self.chunks.len())
+    }
+
     /// Returns the chunk and the offset in the chunk of a slot.
     #[inline]
     fn locate(index: usize) -> (usize, usize) {
@@ -190,32 +201,50 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
         let index = NodeIndex(I::from_usize(self.slot_count));
         let (chunk, offset) = Self::locate(self.slot_count);
         if chunk == self.chunks.len() {
-            // The first chunk grows on demand, the others get their full size at once.
-            self.chunks.push(if chunk == 0 {
-                Vec::new()
-            } else {
-                Vec::with_capacity(CHUNK_SIZE)
-            });
+            // Every chunk gets its full capacity at once, so pushing into it never reallocates it,
+            // and the address of a slot never changes while the arena lives.
+            self.chunks.push(Vec::with_capacity(CHUNK_SIZE));
         }
         let chunk = &mut self.chunks[chunk];
         debug_assert_eq!(chunk.len(), offset);
+        debug_assert!(chunk.len() < chunk.capacity());
+        // Moving the chunk's `Vec` (when `self.chunks` grows) does not move its buffer.
+        // `Vec::push` does not reallocate when the capacity suffices, and it does not create a reference to the other
+        // elements, so a node that the search holds by pointer stays valid.
         chunk.push(Some(node));
         self.slot_count += 1;
         Ok(index)
     }
 
+    /// Returns the slot with the given index.
+    ///
+    /// The slot is accessed by pointer arithmetic, without creating a reference to its whole chunk,
+    /// so this does not conflict with a pointer to another slot that is held by the search
+    /// (see [`Self::get_ptr`]).
     #[inline]
     fn slot(&self, index: NodeIndex<I>) -> &Option<Node> {
         debug_assert!(index.as_usize() < self.slot_count);
         let (chunk, offset) = Self::locate(index.as_usize());
-        &self.chunks[chunk][offset]
+        let chunk = &self.chunks[chunk];
+        assert!(offset < chunk.len());
+        // SAFETY: `offset` is below the length of the chunk, so the pointer is in bounds of its buffer and points to an
+        // initialised slot. The returned reference borrows `self`, so the slot cannot be changed while it lives.
+        unsafe { &*chunk.as_ptr().add(offset) }
     }
 
+    /// Returns the slot with the given index mutably.
+    ///
+    /// Like [`Self::slot`], this does not create a reference to the other slots of the chunk.
     #[inline]
     fn slot_mut(&mut self, index: NodeIndex<I>) -> &mut Option<Node> {
         debug_assert!(index.as_usize() < self.slot_count);
         let (chunk, offset) = Self::locate(index.as_usize());
-        &mut self.chunks[chunk][offset]
+        let chunk = &mut self.chunks[chunk];
+        assert!(offset < chunk.len());
+        // SAFETY: `offset` is below the length of the chunk, so the pointer is in bounds of its buffer and points to an
+        // initialised slot. The returned reference mutably borrows `self`, so no other reference to the slot can be
+        // created through the arena while it lives.
+        unsafe { &mut *chunk.as_mut_ptr().add(offset) }
     }
 
     /// Returns the node at the given index.
@@ -236,6 +265,19 @@ impl<Node, I: ArenaIndex> NodeArena<Node, I> {
         self.slot_mut(index)
             .as_mut()
             .unwrap_or_else(|| panic!("node {index} was removed from the arena"))
+    }
+
+    /// Returns a pointer to the node at the given index, which is not bound to a borrow of the arena.
+    ///
+    /// Since chunks are never reallocated, the pointer stays valid for reads while the arena is changed only by
+    /// inserting nodes and by accessing, taking or removing *other* nodes.
+    /// It becomes invalid when this node is taken, removed or accessed mutably (e.g. with [`Self::get_mut`]),
+    /// or when the arena is reset or dropped.
+    ///
+    /// **Panics** if the node was removed or taken.
+    #[inline]
+    pub(crate) fn get_ptr(&self, index: NodeIndex<I>) -> NonNull<Node> {
+        NonNull::from(self.get(index))
     }
 
     /// Moves the node out of its slot, keeping the slot reserved.

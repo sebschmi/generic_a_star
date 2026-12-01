@@ -25,7 +25,7 @@ checksum = "120133d4db2ec47efe2e26502ee984747630c67f51974fca0b6c1340cf2368d3"
 
 [[package]]
 name = "generic_a_star"
-version = "9.0.0"
+version = "9.0.1"
 dependencies = [
  "binary-heap-plus",
  "compare",

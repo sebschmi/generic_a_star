@@ -232,6 +232,9 @@ fn closed_successors_are_not_pushed() {
     }
 }
 
+/// The number of random cases of the model-based tests (fewer under Miri, which is slow).
+const CASE_COUNT: usize = if cfg!(miri) { 20 } else { 2000 };
+
 /// A small deterministic pseudo random number generator (xorshift64*).
 struct Random(u64);
 
@@ -334,7 +337,7 @@ fn check_search<
 #[test]
 fn random_graphs_find_shortest_paths() {
     let mut random = Random(0x1234_5678_9abc_def1);
-    for case in 0..2000 {
+    for case in 0..CASE_COUNT {
         let node_count = 1 + random.below(12) as usize;
         let edges = random_graph(&mut random, node_count);
         let target = random.below(node_count as u64) as usize;
@@ -418,7 +421,7 @@ fn random_graphs_find_shortest_paths() {
 #[test]
 fn resumed_search_closes_all_nodes_within_cost_limit() {
     let mut random = Random(0x0fed_cba9_8765_4321);
-    for case in 0..2000 {
+    for case in 0..CASE_COUNT {
         let node_count = 1 + random.below(12) as usize;
         let edges = random_graph(&mut random, node_count);
         let target = random.below(node_count as u64) as usize;
@@ -466,6 +469,7 @@ fn resumed_search_closes_all_nodes_within_cost_limit() {
 /// A search that needs more nodes at the same time than its index type allows fails with an error
 /// instead of panicking, and the same search with a larger index type succeeds.
 #[test]
+#[cfg_attr(miri, ignore = "inserts 65535 nodes, too slow for Miri")]
 fn full_arena_is_an_error() {
     // The root has more successors than an arena with u16 indices can hold, and the target is behind the last one.
     let successor_count = <u16 as ArenaIndex>::CAPACITY + 10;

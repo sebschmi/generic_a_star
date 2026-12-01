@@ -116,6 +116,30 @@ jobs:
       - name: cargo doc
         run: cargo doc --all-features
 
+  rust_miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    needs: ["rust_check", "rust_format"]
+
+    strategy:
+      fail-fast: true
+      matrix:
+        miriflags: ["", "-Zmiri-tree-borrows"]
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Install toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: nightly
+          components: miri
+
+      - name: cargo miri test
+        run: cargo +nightly miri test --all-features
+        env:
+          MIRIFLAGS: ${{matrix.miriflags}}
+
   rust_check_os_compatiblity:
     name: Rust check
     runs-on: ${{ matrix.runner }}

@@ -195,7 +195,7 @@ mod tests {
 
         let mut model = Model::default();
         let mut last_cost = 0;
-        for id in 0..5000 {
+        for id in 0..if cfg!(miri) { 300 } else { 5000 } {
             let cost = (last_cost + next() % 20).saturating_sub(3);
             let node = Node {
                 cost: cost.into(),

@@ -139,7 +139,12 @@ fn removed_node(index: usize) -> ! {
 }
 
 /// The base-2 logarithm of the number of slots of a chunk.
+///
+/// Under Miri, chunks are small, so the tests cross chunk boundaries without inserting many nodes.
+#[cfg(not(miri))]
 const CHUNK_SIZE_LOG2: u32 = 16;
+#[cfg(miri)]
+const CHUNK_SIZE_LOG2: u32 = 4;
 pub(crate) const CHUNK_SIZE: usize = 1 << CHUNK_SIZE_LOG2;
 
 /// Stores the nodes of an A* search.
@@ -451,6 +456,7 @@ mod tests {
 
     /// A full arena returns an error instead of panicking, and accepts nodes again once a slot is free.
     #[test]
+    #[cfg_attr(miri, ignore = "inserts 65535 nodes, too slow for Miri")]
     fn full_arena() {
         let mut arena = NodeArena::<usize, u16>::new();
         let capacity = <u16 as ArenaIndex>::CAPACITY;

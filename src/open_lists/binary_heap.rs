@@ -196,7 +196,7 @@ mod tests {
         for round in 0..3 {
             let mut model =
                 binary_heap_plus::BinaryHeap::from_vec_cmp(Vec::new(), AStarNodeComparator);
-            for id in 0..5000 {
+            for id in 0..if cfg!(miri) { 300 } else { 5000 } {
                 let node = Node {
                     cost: (next() % 30).into(),
                     score: (next() % 3) as usize,
